@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI Translator Pro</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        darkMode: 'media',
+        theme: {
+          extend: {
+            colors: {
+              'glass-bg-light': 'rgba(255, 255, 255, 0.4)',
+              'glass-border-light': 'rgba(255, 255, 255, 0.6)',
+              'glass-bg-dark': 'rgba(42, 42, 52, 0.4)',
+              'glass-border-dark': 'rgba(42, 42, 52, 0.6)',
+            }
+          }
+        }
+      }
+    </script>
+  <script type="importmap">
+{
+  "imports": {
+    "react-dom/client": "https://aistudiocdn.com/react-dom@19.2.0/client",
+    "@google/genai": "https://aistudiocdn.com/@google/genai@^1.28.0",
+    "react": "https://aistudiocdn.com/react@^19.2.0"
+  }
+}
+</script>
+<link rel="stylesheet" href="/index.css">
+</head>
+  <body class="bg-gray-100 dark:bg-gray-900">
+    <div id="root"></div>
+    <script type="module">
+      import React, { useState, useCallback, useEffect, useRef } from 'react';
+      import ReactDOM from 'react-dom/client';
+      import { GoogleGenAI, Type, Modality } from "@google/genai";
+
+      // --- Constants ---
+      const SUPPORTED_LANGUAGES = [
+        { code: 'auto', name: 'Auto-Detect' },
+        { code: 'en', name: 'English' },
+        { code: 'es', name: 'Spanish' },
+        { code: 'fr', name: 'French' },
+        { code: 'de', name: 'German' },
+        { code: 'it', name: 'Italian' },
+        { code: 'ja', name: 'Japanese' },
+        { code: 'ko', name: 'Korean' },
+        { code: 'pt', name: 'Portuguese' },
+        { code: 'ru', name: 'Russian' },
+        { code: 'zh', name: 'Chinese' },
+        { code: 'ar', name: 'Arabic' },
+        { code: 'hi', name: 'Hindi' },
+        { code: 'uz', name: 'Uzbek' },
+      ];
+
+      // --- Audio Utils ---
+      function decode(base64) {
+        const binaryString = atob(base64);
+        const len = binaryString.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+          bytes[i] = binaryString.charCodeAt(i);
+        }
+        return bytes;
+      }
+
+      async function decodeAudioData(data, ctx, sampleRate, numChannels) {
+        const dataInt16 = new Int16Array(data.buffer);
+        const frameCount = dataInt16.length / numChannels;
+        const buffer = ctx.createBuffer(numChannels, frameCount, sampleRate);
+
+        for (let channel = 0; channel < numChannels; channel++) {
+          const channelData = buffer.getChannelData(channel);
+          for (let i = 0; i < frameCount; i++) {
+            channelData[i] = dataInt16[i * numChannels + channel] / 32768.0;
+          }
+        }
+        return buffer;
+      }
+      
+      // --- Gemini Service ---
+      if (!process.env.API_KEY) {
+          // In a real app, you might want to show a user-friendly error message
+          // instead of throwing an error, but this is fine for this context.
+          const rootEl = document.getElementById('root');
+          if (rootEl) {
+              rootEl.innerHTML = '<div style="padding: 2rem; text-align: center; font-family: sans-serif; color: red;"><strong>Error:</strong> API_KEY environment variable not set. Please configure it to use the application.</div>';
+          }
+          throw new Error("API_KEY environment variable not set");
+      }
+
+      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+
+      async function detectLanguage(text) {
+          const model = 'gemini-2.5-flash';
+          const prompt = `Detect the language of the following text and respond with only the two-letter ISO 639-1 code. Text: "${text}"`;
+          
+          const response = await ai.models.generateContent({
+              model: model,
+              contents: prompt,
+          });
+          
+          return response.text.trim().toLowerCase();
+      }
+
+      async function translateText(text, sourceLang, targetLang) {
+          const model = 'gemini-2.5-flash';
+          const prompt = `Translate the following text from ${sourceLang} to ${targetLang}. Also provide the International Phonetic Alphabet (IPA) transcription for BOTH the original source text and the translated word.
+      Text: "${text}"`;
+
+          const response = await ai.models.generateContent({
+              model,
+              contents: prompt,
+              config: {
+                  responseMimeType: "application/json",
+                  responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                          translation: { type: Type.STRING, description: "The translated text." },
+                          transcription: { type: Type.STRING, description: "The IPA transcription of the translated text." },
+                          sourceTranscription: { type: Type.STRING, description: "The IPA transcription of the source text." }
+                      },
+                      required: ["translation", "transcription", "sourceTranscription"]
+                  }
+              }
+          });
+
+          try {
+              const jsonResponse = JSON.parse(response.text);
+              return {
+                  translation: jsonResponse.translation || '',
+                  transcription: jsonResponse.transcription || '',
+                  sourceTranscription: jsonResponse.sourceTranscription || '',
+              };
+          } catch (e) {
+              return { translation: response.text, transcription: '', sourceTranscription: '' };
+          }
+      }
+
+      async function textToSpeech(text, languageName) {
+          const model = "gemini-2.5-flash-preview-tts";
+          
+          const response = await ai.models.generateContent({
+              model: model,
+              contents: [{ parts: [{ text: `Read this text in ${languageName}: ${text}` }] }],
+              config: {
+                  responseModalities: [Modality.AUDIO],
+                  speechConfig: {
+                      voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: 'Kore' },
+                      },
+                  },
+              },
+          });
+          
+          const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (!base64Audio) {
+              throw new Error("No audio data returned from API.");
+          }
+          return base64Audio;
+      }
+
+      async function generateImage(prompt) {
+          const model = 'gemini-2.5-flash-image';
+
+          const response = await ai.models.generateContent({
+            model,
+            contents: {
+              parts: [
+                {
+                  text: `A vivid, artistic, and high-quality image representing the concept of: ${prompt}`,
+                },
+              ],
+            },
+            config: {
+                responseModalities: [Modality.IMAGE],
+            },
+          });
+
+          for (const part of response.candidates[0].content.parts) {
+            if (part.inlineData) {
+              const base64ImageBytes = part.inlineData.data;
+              return base64ImageBytes;
+            }
+          }
+          
+          throw new Error("No image data returned from API.");
+      }
+
+      // --- Components ---
+      const Icon = ({ children, className }) => (
+        React.createElement('svg', {
+          xmlns: "http://www.w3.org/2000/svg",
+          fill: "none",
+          viewBox: "0 0 24 24",
+          strokeWidth: 1.5,
+          stroke: "currentColor",
+          className: `w-6 h-6 ${className || ''}`
+        }, children)
+      );
+
+      const ArrowPathIcon = ({className}) => React.createElement(Icon, {className}, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0011.664 0l3.181-3.183m-11.664 0l3.181-3.183a8.25 8.25 0 00-11.664 0l3.181 3.183"}));
+      const MicrophoneIcon = () => React.createElement(Icon, null, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"}), React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M19 10v2a7 7 0 01-14 0v-2"}));
+      const SpeakerWaveIcon = () => React.createElement(Icon, null, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M19.114 5.636a9 9 0 010 12.728M16.463 8.288a5.25 5.25 0 010 7.424M6.75 8.25l4.72-4.72a.75.75 0 011.28.53v15.88a.75.75 0 01-1.28.53l-4.72-4.72H4.51c-.88 0-1.704-.507-1.938-1.354A9.01 9.01 0 012.25 12c0-.83.112-1.633.322-2.396C2.806 8.756 3.63 8.25 4.51 8.25H6.75z"}));
+      const PhotoIcon = () => React.createElement(Icon, null, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z"}));
+      const ArrowsRightLeftIcon = () => React.createElement(Icon, null, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M7.5 21L3 16.5m0 0L7.5 12M3 16.5h18m-7.5-14L21 6.5m0 0L16.5 11M21 6.5H3"}));
+      const ChevronDownIcon = ({className}) => React.createElement(Icon, {className}, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M19.5 8.25l-7.5 7.5-7.5-7.5"}));
+      const HistoryIcon = () => React.createElement(Icon, null, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"}));
+      const XCircleIcon = () => React.createElement(Icon, null, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M9.75 9.75l4.5 4.5m0-4.5l-4.5 4.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z"}));
+      const CopyIcon = () => React.createElement(Icon, null, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M15.75 17.25v3.375c0 .621-.504 1.125-1.125 1.125h-9.75a1.125 1.125 0 01-1.125-1.125V7.875c0-.621.504-1.125 1.125-1.125H6.75"}), React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M16.5 3.75H10.5a1.125 1.125 0 00-1.125 1.125v9.75c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125V8.25L16.5 3.75z"}), React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M16.5 3.75v4.5h4.5"}));
+      const CheckIcon = ({className}) => React.createElement(Icon, {className}, React.createElement('path', {strokeLinecap:"round", strokeLinejoin:"round", d:"M4.5 12.75l6 6 9-13.5"}));
+
+      const IconButton = ({ children, className, ...props }) => {
+        return React.createElement('button', {
+          ...props,
+          className: `p-2.5 rounded-full text-slate-600 dark:text-slate-300 hover:bg-black/10 dark:hover:bg-white/10 transition-colors focus:outline-none focus:ring-2 focus:ring-purple-500 focus:ring-offset-2 focus:ring-offset-transparent ${className || ''}`
+        }, children);
+      };
+
+      const LanguageSelector = ({ selectedLang, setSelectedLang, languages }) => {
+        const [isOpen, setIsOpen] = useState(false);
+        const ref = useRef(null);
+
+        useEffect(() => {
+          const handleClickOutside = (event) => {
+            if (ref.current && !ref.current.contains(event.target)) {
+              setIsOpen(false);
+            }
+          };
+          document.addEventListener("mousedown", handleClickOutside);
+          return () => document.removeEventListener("mousedown", handleClickOutside);
+        }, []);
+
+        const handleSelect = (lang) => {
+          setSelectedLang(lang);
+          setIsOpen(false);
+        };
+
+        return React.createElement('div', { className: "relative", ref: ref },
+          React.createElement('button', {
+            onClick: () => setIsOpen(!isOpen),
+            className: "flex items-center gap-2 px-4 py-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+          },
+            React.createElement('span', { className: "font-semibold" }, selectedLang.name),
+            React.createElement(ChevronDownIcon, { className: `w-5 h-5 transition-transform ${isOpen ? 'rotate-180' : ''}` })
+          ),
+          isOpen && React.createElement('div', { className: "absolute z-10 top-full mt-2 w-48 bg-white/70 dark:bg-gray-800/70 backdrop-blur-xl rounded-2xl shadow-lg border border-white/20 dark:border-gray-700/50 overflow-hidden" },
+            React.createElement('ul', { className: "max-h-60 overflow-y-auto p-1" },
+              languages.map(lang => React.createElement('li', { key: lang.code },
+                React.createElement('button', {
+                  onClick: () => handleSelect(lang),
+                  className: `w-full text-left px-3 py-2 rounded-lg text-sm ${selectedLang.code === lang.code ? 'bg-purple-500 text-white' : 'hover:bg-black/5 dark:hover:bg-white/5'}`
+                }, lang.name)
+              ))
+            )
+          )
+        );
+      };
+
+      const HistorySidebar = ({ history, onItemClick }) => {
+        const [isOpen, setIsOpen] = useState(false);
+
+        return React.createElement('div', { className: "w-full lg:w-72 lg:max-h-[80vh] flex-shrink-0" },
+          React.createElement('div', { className: "bg-glass-bg-light dark:bg-glass-bg-dark border border-glass-border-light dark:border-glass-border-dark shadow-xl rounded-3xl backdrop-blur-lg w-full flex flex-col" },
+            React.createElement('button', {
+              onClick: () => setIsOpen(!isOpen),
+              className: "flex items-center justify-between w-full p-4 text-left lg:pointer-events-none"
+            },
+              React.createElement('div', { className: "flex items-center gap-3" },
+                React.createElement(HistoryIcon, null),
+                React.createElement('h2', { className: "font-bold text-xl" }, "History")
+              ),
+              React.createElement(ChevronDownIcon, { className: `w-6 h-6 transition-transform lg:hidden ${isOpen ? 'rotate-180' : ''}` })
+            ),
+            React.createElement('div', { className: `overflow-y-auto transition-all duration-300 ease-in-out ${isOpen ? 'max-h-96' : 'max-h-0'} lg:max-h-full` },
+              history.length === 0 ?
+                React.createElement('p', { className: "text-center p-8 text-slate-500 dark:text-slate-400" }, "Your translation history will appear here.") :
+                React.createElement('ul', { className: "p-2" },
+                  history.map(item => React.createElement('li', { key: item.id, className: "mb-2" },
+                    React.createElement('button', {
+                      onClick: () => onItemClick(item),
+                      className: "w-full text-left p-3 rounded-2xl hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+                    },
+                      React.createElement('p', { className: "font-semibold truncate" }, item.sourceText),
+                      React.createElement('p', { className: "text-slate-600 dark:text-slate-300 truncate" }, item.translatedText),
+                      React.createElement('p', { className: "text-xs text-slate-400 dark:text-slate-500 mt-1" }, `${item.sourceLang} → ${item.targetLang}`)
+                    )
+                  ))
+                )
+            )
+          )
+        );
+      };
+
+      const TranslatorCard = ({
+        sourceText, setSourceText, translatedText, sourceLang, setSourceLang,
+        targetLang, setTargetLang, detectedLang, transcription, sourceTranscription,
+        isLoading, isRecording, isSpeaking, isSpeakingSource, isGeneratingImage,
+        copySuccess, copySourceSuccess, onTranslate, onSwapLanguages, onVoiceInput,
+        onTextToSpeech, onSourceTextToSpeech, onGenerateImage, onClearText,
+        onCopy, onCopySource
+      }) => {
+        return React.createElement('div', { className: "bg-glass-bg-light dark:bg-glass-bg-dark border border-glass-border-light dark:border-glass-border-dark shadow-xl rounded-3xl backdrop-blur-lg w-full flex flex-col" },
+          React.createElement('div', { className: "flex items-start justify-between p-3 border-b border-slate-300/50 dark:border-slate-700/50" },
+            React.createElement('div', { className: "flex-1 flex justify-start" },
+              React.createElement('div', { className: "text-center" },
+                React.createElement(LanguageSelector, { selectedLang: sourceLang, setSelectedLang: setSourceLang, languages: SUPPORTED_LANGUAGES }),
+                React.createElement('div', { className: "h-5 flex items-center justify-center" },
+                  detectedLang && React.createElement('p', { className: "text-xs text-purple-600 dark:text-purple-400 mt-1" }, `${detectedLang} detected`)
+                )
+              )
+            ),
+            React.createElement('div', { className: "pt-2" },
+              React.createElement(IconButton, { onClick: onSwapLanguages, disabled: sourceLang.code === 'auto', "aria-label": "Swap languages", className: "disabled:opacity-40 disabled:cursor-not-allowed" },
+                React.createElement(ArrowsRightLeftIcon, null)
+              )
+            ),
+            React.createElement('div', { className: "flex-1 flex justify-end" },
+              React.createElement('div', { className: "text-center" },
+                React.createElement(LanguageSelector, { selectedLang: targetLang, setSelectedLang: setTargetLang, languages: SUPPORTED_LANGUAGES.filter(l => l.code !== 'auto') }),
+                React.createElement('div', { className: "h-5" })
+              )
+            )
+          ),
+          React.createElement('div', { className: "flex flex-col md:flex-row flex-grow" },
+            React.createElement('div', { className: "w-full md:w-1/2 p-4 border-r border-slate-300/50 dark:border-slate-700/50 relative" },
+              React.createElement('div', { className: "absolute top-4 right-4 flex items-center gap-2" },
+                sourceText && React.createElement(React.Fragment, null,
+                  React.createElement(IconButton, { onClick: onSourceTextToSpeech, disabled: isSpeakingSource, "aria-label": "Listen to source text" },
+                    isSpeakingSource ? React.createElement('div', { className: "animate-pulse" }, React.createElement(SpeakerWaveIcon, null)) : React.createElement(SpeakerWaveIcon, null)
+                  ),
+                  React.createElement(IconButton, { onClick: onCopySource, "aria-label": "Copy source text" },
+                    copySourceSuccess ? React.createElement(CheckIcon, { className: "text-green-500" }) : React.createElement(CopyIcon, null)
+                  )
+                )
+              ),
+              React.createElement('textarea', {
+                value: sourceText,
+                onChange: (e) => setSourceText(e.target.value),
+                placeholder: "Enter text...",
+                className: "w-full h-48 md:h-64 bg-transparent resize-none focus:outline-none text-lg placeholder-slate-500 dark:placeholder-slate-400"
+              }),
+              sourceTranscription && React.createElement('p', { className: "text-purple-600 dark:text-purple-400 text-base absolute bottom-4 left-4 pointer-events-none" }, `[${sourceTranscription}]`),
+              sourceText && React.createElement(IconButton, { onClick: onClearText, "aria-label": "Clear text", className: "absolute bottom-2 right-2" }, React.createElement(XCircleIcon, null))
+            ),
+            React.createElement('div', { className: "w-full md:w-1/2 p-4 relative" },
+              React.createElement('div', { className: "absolute top-4 right-4 flex items-center gap-2" },
+                translatedText && !isLoading && React.createElement(React.Fragment, null,
+                  React.createElement(IconButton, { onClick: onTextToSpeech, disabled: isSpeaking, "aria-label": "Listen to translation" },
+                    isSpeaking ? React.createElement('div', { className: "animate-pulse" }, React.createElement(SpeakerWaveIcon, null)) : React.createElement(SpeakerWaveIcon, null)
+                  ),
+                  React.createElement(IconButton, { onClick: onCopy, "aria-label": "Copy translation" },
+                    copySuccess ? React.createElement(CheckIcon, { className: "text-green-500" }) : React.createElement(CopyIcon, null)
+                  )
+                )
+              ),
+              React.createElement('div', { className: "w-full h-48 md:h-64 text-lg text-slate-700 dark:text-slate-200 overflow-y-auto" },
+                isLoading ? React.createElement('div', { className: "flex items-center justify-center h-full" }, React.createElement('div', { className: "animate-spin rounded-full h-8 w-8 border-b-2 border-purple-500" })) : React.createElement('p', null, translatedText)
+              ),
+              transcription && !isLoading && React.createElement('p', { className: "text-purple-600 dark:text-purple-400 mt-2 text-base absolute bottom-4 left-4" }, `[${transcription}]`)
+            )
+          ),
+          React.createElement('div', { className: "flex items-center justify-between p-3 border-t border-slate-300/50 dark:border-slate-700/50 flex-wrap gap-2" },
+            React.createElement('div', { className: "flex items-center gap-2" },
+              React.createElement(IconButton, { onClick: onVoiceInput, "aria-label": "Use microphone" },
+                isRecording ? React.createElement('div', { className: "text-red-500 animate-pulse" }, React.createElement(MicrophoneIcon, null)) : React.createElement(MicrophoneIcon, null)
+              ),
+              React.createElement(IconButton, { onClick: onGenerateImage, disabled: isGeneratingImage || !translatedText, "aria-label": "Generate image" }, React.createElement(PhotoIcon, null))
+            ),
+            React.createElement('button', {
+              onClick: onTranslate,
+              disabled: isLoading || !sourceText,
+              className: "px-6 py-2.5 bg-purple-600 text-white font-semibold rounded-full hover:bg-purple-700 disabled:bg-purple-400 disabled:cursor-not-allowed transition-all shadow-lg hover:shadow-purple-300/50 dark:hover:shadow-purple-800/50 flex items-center gap-2"
+            },
+              isLoading && React.createElement(ArrowPathIcon, { className: "animate-spin" }), "Translate"
+            )
+          )
+        );
+      };
+      
+      const App = () => {
+        const [sourceText, setSourceText] = useState('');
+        const [translatedText, setTranslatedText] = useState('');
+        const [sourceLang, setSourceLang] = useState(SUPPORTED_LANGUAGES[0]); // 'auto'
+        const [targetLang, setTargetLang] = useState(SUPPORTED_LANGUAGES.find(l => l.code === 'en') || SUPPORTED_LANGUAGES[1]);
+        const [detectedLang, setDetectedLang] = useState(null);
+        const [transcription, setTranscription] = useState(null);
+        const [sourceTranscription, setSourceTranscription] = useState(null);
+        const [imageUrl, setImageUrl] = useState(null);
+        const [history, setHistory] = useState([]);
+        const [isLoading, setIsLoading] = useState(false);
+        const [isRecording, setIsRecording] = useState(false);
+        const [isSpeaking, setIsSpeaking] = useState(false);
+        const [isSpeakingSource, setIsSpeakingSource] = useState(false);
+        const [isGeneratingImage, setIsGeneratingImage] = useState(false);
+        const [copySuccess, setCopySuccess] = useState(false);
+        const [copySourceSuccess, setCopySourceSuccess] = useState(false);
+        const [error, setError] = useState(null);
+
+        const recognitionRef = useRef(null);
+        const audioContextRef = useRef(null);
+
+        useEffect(() => {
+          const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+          if (SpeechRecognition) {
+            recognitionRef.current = new SpeechRecognition();
+            recognitionRef.current.continuous = false;
+            recognitionRef.current.lang = 'en-US';
+            recognitionRef.current.interimResults = false;
+            recognitionRef.current.maxAlternatives = 1;
+
+            recognitionRef.current.onresult = (event) => {
+              const text = event.results[0][0].transcript;
+              setSourceText(text);
+              setIsRecording(false);
+            };
+
+            recognitionRef.current.onerror = (event) => {
+              setError(`Speech recognition error: ${event.error}`);
+              setIsRecording(false);
+            };
+            
+            recognitionRef.current.onend = () => {
+              setIsRecording(false);
+            };
+          }
+        }, []);
+
+        const handleTranslate = useCallback(async () => {
+          if (!sourceText.trim()) return;
+
+          setIsLoading(true);
+          setError(null);
+          setTranslatedText('');
+          setTranscription(null);
+          setSourceTranscription(null);
+          setImageUrl(null);
+
+          try {
+            let finalSourceLangCode = sourceLang.code;
+            if (sourceLang.code === 'auto') {
+              const detected = await detectLanguage(sourceText);
+              const detectedLangInfo = SUPPORTED_LANGUAGES.find(l => l.code === detected);
+              setDetectedLang(detectedLangInfo ? detectedLangInfo.name : detected.toUpperCase());
+              finalSourceLangCode = detected;
+            } else {
+              setDetectedLang(null);
+            }
+            
+            if (finalSourceLangCode === targetLang.code) {
+              setTranslatedText(sourceText);
+              setIsLoading(false);
+              return;
+            }
+
+            const { translation, transcription: ipa, sourceTranscription: ipaSource } = await translateText(sourceText, finalSourceLangCode, targetLang.code);
+            setTranslatedText(translation);
+            setTranscription(ipa);
+            setSourceTranscription(ipaSource);
+
+            const newHistoryItem = {
+              id: Date.now().toString(),
+              sourceText,
+              translatedText: translation,
+              sourceLang: sourceLang.name,
+              targetLang: targetLang.name,
+            };
+            setHistory(prev => [newHistoryItem, ...prev.slice(0, 19)]);
+          } catch (e) {
+            setError(`Translation failed: ${e.message}`);
+          } finally {
+            setIsLoading(false);
+          }
+        }, [sourceText, sourceLang, targetLang]);
+
+        const handleSwapLanguages = () => {
+          if (sourceLang.code === 'auto') return;
+          setSourceText(translatedText);
+          setTranslatedText(sourceText);
+          const currentSource = sourceLang;
+          setSourceLang(targetLang);
+          setTargetLang(currentSource);
+          setDetectedLang(null);
+          setSourceTranscription(transcription);
+          setTranscription(sourceTranscription);
+        };
+        
+        const handleVoiceInput = () => {
+          if (!recognitionRef.current) {
+            setError("Speech recognition is not supported in this browser.");
+            return;
+          }
+          if (isRecording) {
+            recognitionRef.current.stop();
+            setIsRecording(false);
+          } else {
+            recognitionRef.current.lang = sourceLang.code === 'auto' ? 'en-US' : sourceLang.code;
+            recognitionRef.current.start();
+            setIsRecording(true);
+            setError(null);
+          }
+        };
+
+        const handleSourceTextToSpeech = async () => {
+          if (!sourceText.trim() || isSpeakingSource) return;
+
+          setIsSpeakingSource(true);
+          setError(null);
+          try {
+              if (!audioContextRef.current) {
+                   audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+              }
+              const audioContext = audioContextRef.current;
+              
+              let langCode = sourceLang.code;
+              if (langCode === 'auto') {
+                  langCode = await detectLanguage(sourceText);
+              }
+              const langInfo = SUPPORTED_LANGUAGES.find(l => l.code === langCode);
+              const langName = langInfo ? langInfo.name : 'English'; 
+
+              const base64Audio = await textToSpeech(sourceText, langName);
+              const audioBuffer = await decodeAudioData(
+                  decode(base64Audio),
+                  audioContext,
+                  24000,
+                  1,
+              );
+              const source = audioContext.createBufferSource();
+              source.buffer = audioBuffer;
+              source.connect(audioContext.destination);
+              source.start();
+              source.onended = () => {
+                  setIsSpeakingSource(false);
+              };
+          } catch (e) {
+              setError(`Text-to-speech for source failed: ${e.message}`);
+              setIsSpeakingSource(false);
+          }
+        };
+
+        const handleTextToSpeech = async () => {
+          if (!translatedText || isSpeaking) return;
+
+          setIsSpeaking(true);
+          setError(null);
+          try {
+              if (!audioContextRef.current) {
+                   audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+              }
+              const audioContext = audioContextRef.current;
+              const base64Audio = await textToSpeech(translatedText, targetLang.name);
+              const audioBuffer = await decodeAudioData(
+                  decode(base64Audio),
+                  audioContext,
+                  24000,
+                  1,
+              );
+              const source = audioContext.createBufferSource();
+              source.buffer = audioBuffer;
+              source.connect(audioContext.destination);
+              source.start();
+              source.onended = () => {
+                  setIsSpeaking(false);
+              };
+          } catch (e) {
+              setError(`Text-to-speech failed: ${e.message}`);
+              setIsSpeaking(false);
+          }
+        };
+
+        const handleGenerateImage = async () => {
+            if (!translatedText) return;
+            setIsGeneratingImage(true);
+            setImageUrl(null);
+            setError(null);
+            try {
+                const prompt = translatedText.split(' ').slice(0, 5).join(' ');
+                const base64Image = await generateImage(prompt);
+                setImageUrl(`data:image/png;base64,${base64Image}`);
+            } catch(e) {
+                setError(`Image generation failed: ${e.message}`);
+            } finally {
+                setIsGeneratingImage(false);
+            }
+        };
+
+        const handleClearText = () => {
+          setSourceText('');
+          setTranslatedText('');
+          setDetectedLang(null);
+          setTranscription(null);
+          setSourceTranscription(null);
+          setImageUrl(null);
+          setError(null);
+        };
+        
+        const handleCopySource = async () => {
+          if (!sourceText || copySourceSuccess) return;
+          try {
+            await navigator.clipboard.writeText(sourceText);
+            setCopySourceSuccess(true);
+            setTimeout(() => setCopySourceSuccess(false), 2000);
+          } catch (err) {
+            setError("Failed to copy source text to clipboard.");
+          }
+        };
+
+        const handleCopy = async () => {
+          if (!translatedText || copySuccess) return;
+          try {
+            await navigator.clipboard.writeText(translatedText);
+            setCopySuccess(true);
+            setTimeout(() => setCopySuccess(false), 2000);
+          } catch (err) {
+            setError("Failed to copy text to clipboard.");
+          }
+        };
+
+        const loadFromHistory = (item) => {
+          const newSourceLang = SUPPORTED_LANGUAGES.find(l => l.name === item.sourceLang) || SUPPORTED_LANGUAGES[0];
+          const newTargetLang = SUPPORTED_LANGUAGES.find(l => l.name === item.targetLang) || SUPPORTED_LANGUAGES[1];
+          setSourceText(item.sourceText);
+          setTranslatedText(item.translatedText);
+          setSourceLang(newSourceLang);
+          setTargetLang(newTargetLang);
+          setTranscription(null);
+          setSourceTranscription(null);
+          setImageUrl(null);
+          setError(null);
+          setDetectedLang(null);
+        };
+
+
+        return React.createElement('div', { className: "min-h-screen w-full bg-gradient-to-br from-purple-50 to-blue-100 dark:from-gray-900 dark:to-slate-800 text-slate-800 dark:text-slate-200 font-sans p-4 sm:p-6 lg:p-8 flex flex-col lg:flex-row gap-8 items-start justify-center" },
+          React.createElement(HistorySidebar, { history, onItemClick: loadFromHistory }),
+          React.createElement('div', { className: "w-full max-w-2xl mx-auto flex-grow" },
+            React.createElement(TranslatorCard, {
+              sourceText, setSourceText, translatedText, sourceLang, setSourceLang,
+              targetLang, setTargetLang, detectedLang, transcription, sourceTranscription,
+              isLoading, isRecording, isSpeaking, isSpeakingSource, isGeneratingImage,
+              copySuccess, copySourceSuccess,
+              onTranslate: handleTranslate, onSwapLanguages: handleSwapLanguages, onVoiceInput: handleVoiceInput,
+              onTextToSpeech: handleTextToSpeech, onSourceTextToSpeech: handleSourceTextToSpeech,
+              onGenerateImage: handleGenerateImage, onClearText: handleClearText, onCopy: handleCopy,
+              onCopySource: handleCopySource
+            }),
+            error && React.createElement('div', { className: "mt-4 p-4 text-center bg-red-100 dark:bg-red-900/50 text-red-700 dark:text-red-300 rounded-2xl" }, React.createElement('p', null, error)),
+            isGeneratingImage && React.createElement('div', { className: "mt-8 w-full aspect-square bg-glass-bg-light dark:bg-glass-bg-dark border border-glass-border-light dark:border-glass-border-dark shadow-xl rounded-3xl backdrop-blur-lg flex items-center justify-center flex-col gap-4" },
+              React.createElement('div', { className: "animate-spin rounded-full h-12 w-12 border-b-2 border-purple-500" }),
+              React.createElement('p', { className: "text-lg" }, "Generating image...")
+            ),
+            imageUrl && React.createElement('div', { className: "mt-8 w-full p-4 bg-glass-bg-light dark:bg-glass-bg-dark border border-glass-border-light dark:border-glass-border-dark shadow-xl rounded-3xl backdrop-blur-lg" },
+              React.createElement('img', { src: imageUrl, alt: translatedText, className: "w-full rounded-2xl aspect-square object-cover" }),
+              React.createElement('p', { className: "text-center mt-3 text-lg font-medium italic" }, `"${translatedText}"`)
+            )
+          )
+        );
+      };
+
+      const rootElement = document.getElementById('root');
+      if (!rootElement) {
+        throw new Error("Could not find root element to mount to");
+      }
+
+      const root = ReactDOM.createRoot(rootElement);
+      root.render(
+        React.createElement(React.StrictMode, null, React.createElement(App, null))
+      );
+    </script>
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>
